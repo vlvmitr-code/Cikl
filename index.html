@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Расчёт цикла ПКХМ (CoolProp v7+ WASM)</title>
+    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f8f9fa; color: #333; margin: 0; padding: 20px; }
+        .container { display: flex; gap: 20px; max-width: 1600px; margin: 0 auto; }
+        .controls { flex: 0 0 320px; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); height: fit-content; }
+        .main { flex: 1; display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+        .charts-row { display: flex; gap: 20px; flex-wrap: wrap; }
+        .chart-container { flex: 1 1 45%; background: white; padding: 10px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); height: 550px; min-width: 400px; }
+        .table-container { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); overflow-x: auto; }
+        label { display: block; margin-top: 12px; font-weight: 600; font-size: 14px; color: #00467f;}
+        input, select { width: 100%; padding: 8px; margin-top: 4px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-size: 15px;}
+        button { width: 100%; margin-top: 24px; padding: 12px; background-color: #00467f; color: white; border: none; border-radius: 4px; font-size: 16px; cursor: pointer; font-weight: bold; transition: background 0.2s;}
+        button:hover { background-color: #003366; }
+        button:disabled { background-color: #ccc; cursor: not-allowed; }
+        table { width: 100%; border-collapse: collapse; font-family: monospace; font-size: 14px; }
+        th, td { padding: 10px; text-align: right; border-bottom: 1px solid #e0e0e0; }
+        th { background-color: #e8f0f7; color: #00467f; text-align: center; }
+        td:first-child { text-align: left; font-weight: bold; color: #00467f; }
+        .res-table td:nth-child(2) { text-align: right; }
+        #status { margin-top: 10px; font-size: 13px; color: #e67e22; text-align: center; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <div class="controls">
+        <h3 style="margin-top:0; color:#00467f;">Параметры цикла</h3>
+        <div id="status">Загрузка CoolProp WASM...</div>
+        <label>Хладагент:</label>
+        <select id="fluid" disabled></select>
+        <label>T испарения (°C):</label>
+        <input type="number" id="t_evap" value="-20" step="1">
+        <label>T конденсации (°C):</label>
+        <input type="number" id="t_cond" value="40" step="1">
+        <label>T окруж. среды (°C):</label>
+        <input type="number" id="t_amb" value="25" step="1">
+        <label>Перегрев пара (K):</label>
+        <input type="number" id="dt_sh" value="5" step="1">
+        <label>Переохлаждение (K):</label>
+        <input type="number" id="dt_sc" value="5" step="1">
+        <label>Изоэнтропический КПД:</label>
+        <input type="number" id="eta_is" value="0.75" step="0.01">
+        <label>Холодопроизводительность (кВт):</label>
+        <input type="number" id="q_kw" value="10" step="1">
+        <button id="calcBtn" onclick="calculate()" disabled>Рассчитать</button>
+    </div>
+    <div class="main">
+        <div class="charts-row">
+            <div class="chart-container" id="chart-lgph"></div>
+            <div class="chart-container" id="chart-ts"></div>
+        </div>
+        <div class="table-container">
+            <h3 style="margin-top:0; color:#00467f;">Результаты расчёта</h3>
+            <div id="table-results">Ожидание расчёта...</div>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    import Module from './coolprop.js';
+
+    let CoolProp = null;
+
+    const refrigerantsList = [
+        { id: "R134a", name: "R134a" }, { id: "R410A", name: "R410A" },
+        { id: "R32", name: "R32" }, { id: "R290", name: "R290 (Пропан)" },
+        { id: "R744", name: "R744 (CO2)" }, { id: "R404A", name: "R404A" },
+        { id: "R717", name: "R717 (Аммиак)" }, { id: "R22", name: "R22" },
+        { id: "R507A", name: "R507A" }, { id: "R407C", name: "R407C" },
+        { id: "R600a", name: "R600a (Изобутан)" }, { id: "R1234yf", name: "R1234yf" }
+    ];
+
+    async function initCoolProp() {
+        const statusDiv = document.getElementById('status');
+        try {
+            CoolProp = await Module();
+            
+            console.log("CoolProp успешно инициализирован:", CoolProp);
+            statusDiv.innerText = "CoolProp успешно загружен!";
+            statusDiv.style.color = "green";
+            
+            populateFluids();
+            document.getElementById('fluid').disabled = false;
+            document.getElementById('calcBtn').disabled = false;
+            calculate();
+            
+        } catch (error) {
+            console.error("Ошибка инициализации CoolProp:", error);
+            statusDiv.innerText = "Ошибка загрузки: " + error.message;
+            statusDiv.style.color = "red";
+        }
+    }
+
+    function populateFluids() {
+        const select = document.getElementById('fluid');
+        select.innerHTML = '';
+        refrigerantsList.forEach(f => {
+            const opt = document.createElement('option');
+            opt.value = f.id; opt.text = f.name;
+            select.appendChild(opt);
+        });
+    }
+
+    function getProp(output, key1, val1, key2, val2, fluid) {
+        try { return CoolProp.PropsSI(output, key1, val1, key2, val2, fluid); }
+        catch (e) { return NaN; }
+    }
+
+    window.calculate = function() {
+        if (!CoolProp) return;
+
+        const fluid = document.getElementById('fluid').value;
+        const t_evap_C = parseFloat(document.getElementById('t_evap').value);
+        const t_cond_C = parseFloat(document.getElementById('t_cond').value);
+        const dt_sh = parseFloat(document.getElementById('dt_sh').value);
+        const dt_sc = parseFloat(document.getElementById('dt_sc').value);
+        const eta_is = parseFloat(document.getElementById('eta_is').value);
+        const q_kw = parseFloat(document.getElementById('q_kw').value);
+
+        const t_evap_K = t_evap_C + 273.15;
+        const t_cond_K = t_cond_C + 273.15;
+
+        try {
+            const t_crit = getProp('Tcrit', '', 0, '', 0, fluid);
+            const is_trans = t_cond_K >= t_crit;
+
+            const p_evap = getProp('P', 'T', t_evap_K, 'Q', 1, fluid);
+            let p_cond, hL_cond, hV_cond, sV_cond, sL_cond;
+            if (is_trans) {
+                p_cond = 90e5;
+                hL_cond = getProp('H', 'P', p_cond, 'T', t_cond_K, fluid);
+                hV_cond = hL_cond; sV_cond = NaN; sL_cond = NaN;
+            } else {
+                p_cond = getProp('P', 'T', t_cond_K, 'Q', 0, fluid);
+                hL_cond = getProp('H', 'T', t_cond_K, 'Q', 0, fluid);
+                hV_cond = getProp('H', 'T', t_cond_K, 'Q', 1, fluid);
+                sV_cond = getProp('S', 'T', t_cond_K, 'Q', 1, fluid);
+                sL_cond = getProp('S', 'T', t_cond_K, 'Q', 0, fluid);
+            }
+
+            const t1_K = t_evap_K + dt_sh;
+            const h1 = getProp('H', 'T', t1_K, 'P', p_evap, fluid) / 1000;
+            const s1 = getProp('S', 'T', t1_K, 'P', p_evap, fluid);
+
+            const h2s = getProp('H', 'P', p_cond, 'S', s1, fluid) / 1000;
+            const t2s_K = getProp('T', 'P', p_cond, 'S', s1, fluid);
+
+            const h2 = h1 + (h2s - h1) / eta_is;
+            const s2 = getProp('S', 'P', p_cond, 'H', h2*1000, fluid);
+            const t2_K = getProp('T', 'P', p_cond, 'H', h2*1000, fluid);
+
+            let t3_K, h3, s3;
+            if (is_trans) {
+                t3_K = t_cond_K;
+                h3 = hL_cond / 1000;
+                s3 = getProp('S', 'T', t3_K, 'P', p_cond, fluid);
+            } else {
+                t3_K = t_cond_K - dt_sc;
+                h3 = getProp('H', 'T', t3_K, 'P', p_cond, fluid) / 1000;
+                s3 = getProp('S', 'T', t3_K, 'P', p_cond, fluid);
+            }
+
+            const h4 = h3;
+            const s4 = getProp('S', 'P', p_evap, 'H', h4*1000, fluid);
+
+            const w = h2 - h1;
+            const q0 = h1 - h4;
+            const qk = h2 - h3;
+            const cop = q0 / w;
+            const m_dot = q_kw / q0;
+            const w_comp = m_dot * w;
+            const q_cond = m_dot * qk;
+
+            drawLgPh(fluid, t_evap_K, t_cond_K, p_evap/1e5, p_cond/1e5, h1, h2s, h2, h3, h4, is_trans);
+            drawTs(fluid, t_evap_C, t_cond_C, t1_K-273.15, t2s_K-273.15, t2_K-273.15, t3_K-273.15, t_evap_C, s1, s2, s3, s4, p_evap, p_cond, is_trans, q0, qk, w);
+            drawTable(fluid, t_evap_C, dt_sh, t_cond_C, dt_sc, p_evap/1e5, p_cond/1e5, h1, h2s, h2, h3, h4, w, q0, qk, cop, m_dot, w_comp, q_cond, is_trans);
+
+        } catch (error) {
+            console.error("Ошибка расчёта:", error);
+            alert("Ошибка при расчёте. Проверьте параметры.\n" + error.message);
+        }
+    };
+
+    function drawLgPh(fluid, t_evap_K, t_cond_K, p_evap, p_cond, h1, h2s, h2, h3, h4, is_trans) {
+        const h_cycle_min = Math.min(h3, h4);
+        const h_cycle_max = Math.max(h2, h1);
+        const h_span = h_cycle_max - h_cycle_min;
+        const x_min = h_cycle_min - h_span * 0.4;
+        const x_max = h_cycle_max + h_span * 0.4;
+        const y_min_log = Math.log10(p_evap * 0.1);
+        const y_max_log = Math.log10(p_cond * 2.0);
+
+        const t_crit = getProp('Tcrit', '', 0, '', 0, fluid);
+        let t_min_dome = Math.max(getProp('Ttriple', '', 0, '', 0, fluid), t_evap_K - 20);
+        let t_max_dome = is_trans ? t_crit - 1 : t_cond_K + 20;
+
+        let hL_curve = [], hV_curve = [], p_curve = [];
+        for (let t = t_min_dome; t <= t_max_dome; t += 2) {
+            let hL = getProp('H', 'T', t, 'Q', 0, fluid) / 1000;
+            let hV = getProp('H', 'T', t, 'Q', 1, fluid) / 1000;
+            let p = getProp('P', 'T', t, 'Q', 0, fluid) / 1e5;
+            if (!isNaN(hL) && !isNaN(hV) && !isNaN(p)) {
+                hL_curve.push(hL); hV_curve.push(hV); p_curve.push(p);
+            }
+        }
+
+        const cycle_h = [h1, h2, h3, h4, h1];
+        const cycle_p = [p_evap, p_cond, p_cond, p_evap, p_evap];
+        const y_qcond = p_evap * 0.65;
+        const y_q0w = p_evap * 0.25;
+
+        const shapes = [
+            { type: 'line', x0: h3, x1: h2, y0: y_qcond, y1: y_qcond, line: {color: '#dc2626', width: 2} },
+            { type: 'line', x0: h3, x1: h3, y0: y_qcond*0.9, y1: y_qcond*1.1, line: {color: '#dc2626', width: 2} },
+            { type: 'line', x0: h2, x1: h2, y0: y_qcond*0.9, y1: y_qcond*1.1, line: {color: '#dc2626', width: 2} },
+            { type: 'line', x0: h4, x1: h1, y0: y_q0w, y1: y_q0w, line: {color: '#16a34a', width: 2} },
+            { type: 'line', x0: h4, x1: h4, y0: y_q0w*0.9, y1: y_q0w*1.1, line: {color: '#16a34a', width: 2} },
+            { type: 'line', x0: h1, x1: h1, y0: y_q0w*0.9, y1: y_q0w*1.1, line: {color: '#16a34a', width: 2} },
+            { type: 'line', x0: h1, x1: h2, y0: y_q0w, y1: y_q0w, line: {color: '#f59e0b', width: 2} },
+            { type: 'line', x0: h2, x1: h2, y0: y_q0w*0.9, y1: y_q0w*1.1, line: {color: '#f59e0b', width: 2} }
+        ];
+
+        const annotations = [
+            { x: h1 + h_span*0.03, y: p_evap * 1.15, text: '1', showarrow: false, font: {color: 'blue', size: 14, weight: 'bold'} },
+            { x: h2s + h_span*0.03, y: p_cond * 1.15, text: '2s', showarrow: false, font: {color: 'gray', size: 14} },
+            { x: h2 + h_span*0.03, y: p_cond * 1.15, text: '2', showarrow: false, font: {color: 'red', size: 14, weight: 'bold'} },
+            { x: h3 + h_span*0.03, y: p_cond * 1.15, text: '3', showarrow: false, font: {color: 'green', size: 14, weight: 'bold'} },
+            { x: h4 + h_span*0.03, y: p_evap * 1.15, text: '4', showarrow: false, font: {color: 'purple', size: 14, weight: 'bold'} }
+        ];
+
+        const txt_qcond = { x: [(h3+h2)/2], y: [y_qcond * 1.25], mode: 'text', text: [(is_trans?'q_отв':'q_конд')+` = ${(h2-h3).toFixed(1)}`], textfont: {color: '#dc2626', size: 13, weight: 'bold'}, showlegend: false };
+        const txt_q0 = { x: [(h4+h1)/2], y: [y_q0w * 1.25], mode: 'text', text: [`q₀ = ${(h1-h4).toFixed(1)}`], textfont: {color: '#16a34a', size: 13, weight: 'bold'}, showlegend: false };
+        const txt_w = { x: [(h1+h2)/2], y: [y_q0w * 1.25], mode: 'text', text: [`w = ${(h2-h1).toFixed(1)}`], textfont: {color: '#f59e0b', size: 13, weight: 'bold'}, showlegend: false };
+
+        const trace1 = { x: hL_curve, y: p_curve, mode: 'lines', name: 'нас. жидкость', line: {color: '#00467f'} };
+        const trace2 = { x: hV_curve, y: p_curve, mode: 'lines', name: 'нас. пар', line: {color: '#00467f'} };
+        const trace3 = { x: cycle_h, y: cycle_p, mode: 'lines+markers', name: 'цикл', line: {color: 'red', width: 3}, marker: {size: 8, color: 'red'} };
+        const trace4 = { x: [h1, h2s], y: [p_evap, p_cond], mode: 'lines', name: '1→2s', line: {color: '#888', dash: 'dash', width: 2} };
+
+        const layout = {
+            title: { text: `lgP–h диаграмма: ${fluid}`, font: {size: 18} },
+            xaxis: { title: 'h, кДж/кг', range: [x_min, x_max], zeroline: false },
+            yaxis: { title: 'P, бар', type: 'log', range: [y_min_log, y_max_log], zeroline: false },
+            shapes: shapes, annotations: annotations, showlegend: true,
+            legend: { x: 0.02, y: 0.98, xanchor: 'left', yanchor: 'top', bgcolor: 'rgba(255,255,255,0.8)', bordercolor: '#ccc', borderwidth: 1 },
+            margin: { l: 60, r: 20, t: 50, b: 60 }, plot_bgcolor: '#f8f9fa'
+        };
+
+        Plotly.newPlot('chart-lgph', [trace1, trace2, trace3, trace4, txt_qcond, txt_q0, txt_w], layout, {responsive: true});
+    }
+
+    function drawTs(fluid, t_evap_C, t_cond_C, t1, t2s, t2, t3, t4, s1, s2, s3, s4, p_evap, p_cond, is_trans, q0, qk, w) {
+        const s_all = [s1, s2, s3, s4];
+        const t_all = [t1, t2, t3, t4, t_evap_C, t_cond_C];
+        const s_min = Math.min(...s_all) - 0.2;
+        const s_max = Math.max(...s_all) + 0.2;
+        const t_min = Math.min(...t_all) - 15;
+        const t_max = Math.max(...t_all) + 15;
+
+        const t_crit = getProp('Tcrit', '', 0, '', 0, fluid);
+        let t_min_dome = Math.max(getProp('Ttriple', '', 0, '', 0, fluid) - 273.15, t_evap_C - 20);
+        let t_max_dome = is_trans ? t_crit - 274.15 : t_cond_C + 20;
+
+        let sL_curve = [], sV_curve = [], t_curve = [];
+        for (let t = t_min_dome; t <= t_max_dome; t += 2) {
+            let sL = getProp('S', 'T', t+273.15, 'Q', 0, fluid);
+            let sV = getProp('S', 'T', t+273.15, 'Q', 1, fluid);
+            if (!isNaN(sL) && !isNaN(sV)) { sL_curve.push(sL); sV_curve.push(sV); t_curve.push(t); }
+        }
+
+        let path_q0_s = [s4], path_q0_t = [t4];
+        let num_steps = 10;
+        for(let i=1; i<=num_steps; i++) {
+            let t_interp = t4 + (t1 - t4) * (i/num_steps);
+            let s_interp = getProp('S', 'T', t_interp+273.15, 'P', p_evap, fluid);
+            if(!isNaN(s_interp)) { path_q0_s.push(s_interp); path_q0_t.push(t_interp); }
+        }
+        const fill_q0_s = [...path_q0_s, s1, s4, s4];
+        const fill_q0_t = [...path_q0_t, t1, t_min, t_min, t4];
+
+        let path_qk_s = [s2], path_qk_t = [t2];
+        for(let i=1; i<=num_steps; i++) {
+            let t_interp = t2 + (t3 - t2) * (i/num_steps);
+            let s_interp = getProp('S', 'T', t_interp+273.15, 'P', p_cond, fluid);
+            if(!isNaN(s_interp)) { path_qk_s.push(s_interp); path_qk_t.push(t_interp); }
+        }
+        const fill_qk_s = [...path_qk_s, s3, s2, s2];
+        const fill_qk_t = [...path_qk_t, t_min, t_min, t2];
+
+        const fill_w_s = [s1, s2, s2s, s1];
+        const fill_w_t = [t1, t2, t2s, t1];
+
+        const trace_q0_fill = { x: fill_q0_s, y: fill_q0_t, mode: 'lines', fill: 'toself', fillcolor: 'rgba(22, 163, 74, 0.15)', line: {width: 0}, showlegend: false, hoverinfo: 'skip' };
+        const trace_qk_fill = { x: fill_qk_s, y: fill_qk_t, mode: 'lines', fill: 'toself', fillcolor: 'rgba(220, 38, 38, 0.15)', line: {width: 0}, showlegend: false, hoverinfo: 'skip' };
+        const trace_w_fill = { x: fill_w_s, y: fill_w_t, mode: 'lines', fill: 'toself', fillcolor: 'rgba(245, 158, 11, 0.25)', line: {width: 0}, showlegend: false, hoverinfo: 'skip' };
+
+        const cyc_s = [...path_q0_s, s1, s2, ...path_qk_s.slice(1), s3, s4];
+        const cyc_t = [...path_q0_t, t1, t2, ...path_qk_t.slice(1), t3, t4];
+
+        const annotations = [
+            { x: s1 + 0.05, y: t1, text: '1', showarrow: false, font: {color: 'blue', size: 14, weight: 'bold'} },
+            { x: s2s + 0.05, y: t2s, text: '2s', showarrow: false, font: {color: 'gray', size: 14} },
+            { x: s2 + 0.05, y: t2, text: '2', showarrow: false, font: {color: 'red', size: 14, weight: 'bold'} },
+            { x: s3 - 0.05, y: t3, text: '3', showarrow: false, font: {color: 'green', size: 14, weight: 'bold'} },
+            { x: s4 - 0.05, y: t4, text: '4', showarrow: false, font: {color: 'purple', size: 14, weight: 'bold'} }
+        ];
+
+        const txt_q0 = { x: [(s4 + s1) / 2], y: [t4 + 8], mode: 'text', text: [`q₀ = ${q0.toFixed(1)}`], textfont: {color: '#16a34a', size: 13, weight: 'bold'}, showlegend: false };
+        const txt_qk = { x: [(s2 + s3) / 2], y: [t2 + 8], mode: 'text', text: [`q_к = ${qk.toFixed(1)}`], textfont: {color: '#dc2626', size: 13, weight: 'bold'}, showlegend: false };
+        const txt_w = { x: [(s1 + s2) / 2], y: [(t1 + t2s) / 2], mode: 'text', text: [`w = ${w.toFixed(1)}`], textfont: {color: '#f59e0b', size: 13, weight: 'bold'}, showlegend: false };
+
+        const trace1 = { x: sL_curve, y: t_curve, mode: 'lines', name: 'нас. жидкость', line: {color: '#00467f'} };
+        const trace2 = { x: sV_curve, y: t_curve, mode: 'lines', name: 'нас. пар', line: {color: '#00467f'} };
+        const trace_cycle = { x: cyc_s, y: cyc_t, mode: 'lines+markers', name: 'цикл', line: {color: 'red', width: 3}, marker: {size: 6, color: 'red'} };
+        const trace_is = { x: [s1, s2s], y: [t1, t2s], mode: 'lines', name: '1→2s', line: {color: '#888', dash: 'dash', width: 2} };
+
+        const layout = {
+            title: { text: `T–s диаграмма: ${fluid}`, font: {size: 18} },
+            xaxis: { title: 's, кДж/(кг·К)', range: [s_min, s_max], zeroline: false },
+            yaxis: { title: 'T, °C', range: [t_min, t_max], zeroline: false },
+            annotations: annotations, showlegend: true,
+            legend: { x: 0.02, y: 0.02, xanchor: 'left', yanchor: 'bottom', bgcolor: 'rgba(255,255,255,0.8)', bordercolor: '#ccc', borderwidth: 1 },
+            margin: { l: 60, r: 20, t: 50, b: 60 }, plot_bgcolor: '#f8f9fa'
+        };
+
+        Plotly.newPlot('chart-ts', [trace_q0_fill, trace_qk_fill, trace_w_fill, trace1, trace2, trace_cycle, trace_is, txt_q0, txt_qk, txt_w], layout, {responsive: true});
+    }
+
+    function drawTable(fluid, t_evap, dt_sh, t_cond, dt_sc, p_evap, p_cond, h1, h2s, h2, h3, h4, w, q0, qk, cop, m_dot, w_comp, q_cond, is_trans) {
+        let html = `
+            <table>
+                <thead><tr><th>Точка</th><th>T, °C</th><th>P, бар</th><th>h, кДж/кг</th></tr></thead>
+                <tbody>
+                    <tr><td>1</td><td>${(t_evap + dt_sh).toFixed(1)}</td><td>${p_evap.toFixed(2)}</td><td>${h1.toFixed(1)}</td></tr>
+                    <tr><td>2s</td><td>—</td><td>${p_cond.toFixed(2)}</td><td>${h2s.toFixed(1)}</td></tr>
+                    <tr><td>2</td><td>—</td><td>${p_cond.toFixed(2)}</td><td>${h2.toFixed(1)}</td></tr>
+                    <tr><td>3</td><td>${is_trans ? t_cond : (t_cond - dt_sc).toFixed(1)}</td><td>${p_cond.toFixed(2)}</td><td>${h3.toFixed(1)}</td></tr>
+                    <tr><td>4</td><td>${t_evap}</td><td>${p_evap.toFixed(2)}</td><td>${h4.toFixed(1)}</td></tr>
+                </tbody>
+            </table>
+            <hr style="margin: 20px 0; border: 0; border-top: 1px solid #ddd;">
+            <table class="res-table">
+                <tr><td>COP</td><td>${cop.toFixed(3)}</td></tr>
+                <tr><td>w (работа)</td><td>${w.toFixed(1)} кДж/кг</td></tr>
+                <tr><td>q₀ (холод)</td><td>${q0.toFixed(1)} кДж/кг</td></tr>
+                <tr><td>q_к (тепло)</td><td>${qk.toFixed(1)} кДж/кг</td></tr>
+                <tr><td>m (расход)</td><td>${m_dot.toFixed(4)} кг/с</td></tr>
+                <tr><td>W (мощность)</td><td>${w_comp.toFixed(2)} кВт</td></tr>
+                <tr><td>Q_к (нагрев)</td><td>${q_cond.toFixed(2)} кВт</td></tr>
+            </table>
+        `;
+        document.getElementById('table-results').innerHTML = html;
+    }
+
+    initCoolProp();
+</script>
+</body>
+</html>
